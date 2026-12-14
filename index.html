@@ -333,7 +333,7 @@
 
             <div class="flex justify-center mb-8 px-4">
                 <button id="door-toggle-btn" onclick="toggleDoor()" class="w-full max-w-[200px] py-3 rounded-full text-xs font-bold tracking-widest uppercase transition-all duration-300 border shadow-sm glass-panel">
-                    Loading reported door status...
+                    Last reported door status: Loading...
                 </button>
             </div>
 
@@ -348,7 +348,7 @@
 
         <!-- Version Indicator -->
         <div class="fixed bottom-4 right-6 z-10 pointer-events-none opacity-40">
-            <span class="text-[10px] font-medium tracking-widest text-gray-500">Alpha 0.17</span>
+            <span class="text-[10px] font-medium tracking-widest text-gray-500">Alpha 0.18</span>
         </div>
 
         <!-- ADMIN LOGIN OVERLAY -->
@@ -615,7 +615,7 @@
         let pendingZone = '';
         let acknowledgedUsers = JSON.parse(localStorage.getItem('rfe_acked_users') || '[]');
         let doorRecordId = null;
-        let currentDoorStatus = 'Locked';
+        let currentDoorStatus = null;
         let activeOccupantsText = 'Empty';
         let selectedRegRole = 'Guest';
 
@@ -862,23 +862,26 @@
         }
 
         // --- DOOR LOGIC ---
+        let doorReportPending = false;
+
         async function initDoorLogic() {
             try {
-                const records = await pb.collection('door').getList(1, 1);
-                if (records.items.length === 0) {
-                    const newDoor = await pb.collection('door').create({ status: 'Locked' });
-                    doorRecordId = newDoor.id;
-                    currentDoorStatus = 'Locked';
-                } else {
-                    doorRecordId = records.items[0].id;
-                    currentDoorStatus = records.items[0].status;
-                }
+                const records = await pb.collection('door').getList(1, 2);
+                if (records.items.length !== 1) { updateDoorUI(); return; }
+                const door = records.items[0];
+                doorRecordId = door.id;
+                currentDoorStatus = door.status;
                 updateDoorUI();
-                pb.collection('door').subscribe('*', function (e) {
-                    currentDoorStatus = e.record.status;
+                await pb.collection('door').subscribe('*', (event) => {
+                    if (event.record?.id !== doorRecordId) return;
+                    currentDoorStatus = event.action === 'delete' ? null : event.record.status;
+                    if (event.action === 'delete') doorRecordId = null;
                     updateDoorUI();
                 });
-            } catch (err) { console.error("Door error:", err); }
+            } catch (err) {
+                console.error('Door status read or subscription unavailable', err);
+                updateDoorUI();
+            }
         }
 
         function updateHeaderStatus() {
@@ -886,51 +889,47 @@
             const ping = document.getElementById('door-ping');
             const dot = document.getElementById('door-dot');
             const text = document.getElementById('door-text');
-
-            if (!indicator) return;
-
-            if (currentDoorStatus === 'Unlocked') {
-                indicator.style.color = '#F59E0B';
-                ping.style.backgroundColor = '#F59E0B'; dot.style.backgroundColor = '#F59E0B';
-            } else {
-                indicator.style.color = '#10B981';
-                ping.style.backgroundColor = '#10B981'; dot.style.backgroundColor = '#10B981';
-            }
-
-            const lockIcon = currentDoorStatus === 'Locked' ? '🔒' : '🔓';
-            text.innerText = `${activeOccupantsText} • ${lockIcon} REPORTED ${currentDoorStatus.toUpperCase()}`;
+            if (!indicator || !text) return;
+            const known = ['Locked', 'Unlocked'].includes(currentDoorStatus);
+            const color = !known ? '#64748B' : currentDoorStatus === 'Locked' ? '#10B981' : '#B45309';
+            indicator.style.color = color;
+            if (ping) ping.style.backgroundColor = color;
+            if (dot) dot.style.backgroundColor = color;
+            text.innerText = activeOccupantsText + ' | Last reported door status: ' + (known ? currentDoorStatus : 'Unavailable');
         }
 
         function updateDoorUI() {
             const toggleBtn = document.getElementById('door-toggle-btn');
-
+            const known = ['Locked', 'Unlocked'].includes(currentDoorStatus);
             if (toggleBtn) {
-                if (currentDoorStatus === 'Unlocked') {
-                    toggleBtn.innerHTML = '<span class="block mb-1">🔓 Reported unlocked</span>Yay, I locked the door';
-                    toggleBtn.className = 'w-full max-w-[250px] py-3 rounded-full text-xs font-bold tracking-widest uppercase bg-amber-50 text-amber-700 border border-amber-300 active:scale-95 transition-all shadow-[0_0_15px_rgba(245,158,11,0.4)]';
-                } else {
-                    toggleBtn.innerHTML = '<span class="block mb-1">🔒 Reported locked</span>I unlocked the door';
-                    toggleBtn.className = 'w-full max-w-[250px] py-3 rounded-full text-xs font-bold tracking-widest uppercase bg-green-50 text-green-700 border border-green-300 active:scale-95 transition-all shadow-[0_0_15px_rgba(16,185,129,0.4)]';
-                }
+                toggleBtn.disabled = !doorRecordId || !known || doorReportPending;
+                const unlocked = currentDoorStatus === 'Unlocked';
+                const label = known ? currentDoorStatus : 'Unavailable';
+                const action = doorReportPending ? 'Saving report...' : !known ? 'Refresh to load the last report'
+                    : unlocked ? 'Report that I locked the door' : 'Report that I unlocked the door';
+                toggleBtn.innerHTML = '<span class="block mb-1">Last reported door status: ' + label + '</span>' + action;
+                toggleBtn.className = 'w-full max-w-[250px] py-3 rounded-full text-xs font-bold tracking-widest uppercase border disabled:opacity-60 ' +
+                    (!known ? 'bg-slate-50 text-slate-600 border-slate-300'
+                        : unlocked ? 'bg-amber-50 text-amber-700 border-amber-300' : 'bg-green-50 text-green-700 border-green-300');
             }
-
             updateHeaderStatus();
         }
 
         async function toggleDoor() {
-            if (!doorRecordId) return;
-            // Resume during the user gesture; audio failure must not affect the report.
+            if (!doorRecordId || doorReportPending || !['Locked', 'Unlocked'].includes(currentDoorStatus)) return;
             if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
             const newStatus = currentDoorStatus === 'Locked' ? 'Unlocked' : 'Locked';
-            currentDoorStatus = newStatus;
+            doorReportPending = true;
             updateDoorUI();
             try {
-                await pb.collection('door').update(doorRecordId, { status: newStatus });
-                try { playDoorReportSound(newStatus); } catch (err) { console.warn('Door report sound unavailable', err); }
+                const saved = await pb.collection('door').update(doorRecordId, {status: newStatus});
+                currentDoorStatus = saved.status;
+                try { playDoorReportSound(saved.status); } catch (_) { /* audio is optional */ }
             } catch (err) {
-                currentDoorStatus = newStatus === 'Locked' ? 'Unlocked' : 'Locked';
+                alert('Could not confirm the door report. Check your connection before trying again.');
+            } finally {
+                doorReportPending = false;
                 updateDoorUI();
-                alert("Could not save the reported door status. Please try again.");
             }
         }
 
@@ -960,45 +959,67 @@
             document.getElementById('btn-accept-key').classList.remove('hidden');
         }
 
-        async function executeCheckIn(usedKey) {
-            playCheckInSound();
-            closeKeyModal();
-            goToView('view-active');
-            document.getElementById('door-status-indicator').classList.replace('hidden', 'flex');
 
-            // If the user physically opened the door with a key, it means the door is now Unlocked.
-            if (usedKey === true && doorRecordId) {
-                try {
-                    currentDoorStatus = 'Unlocked';
-                    updateDoorUI();
-                    await pb.collection('door').update(doorRecordId, { status: 'Unlocked' });
-                } catch (err) {
-                    console.error("Failed to sync door status on key entry", err);
-                }
+        let checkInPending = false;
+        let checkInRetry = null;
+        function newCheckInRequestId() {
+            const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+            const bytes = new Uint8Array(24);
+            let id = '';
+            while (id.length < 15) {
+                crypto.getRandomValues(bytes);
+                for (const b of bytes) if (b < 252 && id.length < 15) id += alphabet[b % 36];
             }
-
+            return id;
+        }
+        async function executeCheckIn(usedKey) {
+            if (checkInPending || localStorage.getItem('rfe_glass_record_id')) return;
+            checkInPending = true;
             try {
-                const isGuest = !!window.guestSession;
-                const logData = {
-                    name: isGuest ? window.guestSession.name : pb.authStore.model.name,
-                    role: isGuest ? window.guestSession.role : pb.authStore.model.role,
-                    zone: pendingZone,
-                    status: 'Checked In',
-                    usedKey: usedKey
-                };
-
-                // Append guest reason to the name visually if provided
-                if (isGuest && window.guestSession.guestReason) {
-                    logData.name = `${window.guestSession.name} (${window.guestSession.guestReason})`;
+                const guest = window.guestSession;
+                const member = pb.authStore.model;
+                if (!guest && (!pb.authStore.isValid || !member)) {
+                    alert('Please sign in again before checking in.');
+                    return;
                 }
-
-                const record = await pb.collection('logs').create(logData);
-
+                const zone = pendingZone;
+                let record;
+                if (usedKey === true) {
+                    if (!doorRecordId) {
+                        alert('Last reported door status is unavailable. Refresh and try the keyholder check-in again.');
+                        return;
+                    }
+                    const payload = { doorId: doorRecordId, zone, guest: Boolean(guest) };
+                    if (guest) { payload.name = guest.name; payload.reason = guest.guestReason || ''; }
+                    const retryKey = JSON.stringify([payload, member?.id || 'guest']);
+                    if (checkInRetry?.key !== retryKey) checkInRetry = {key: retryKey, id: newCheckInRequestId()};
+                    record = await pb.send('/api/cacs/check-in-with-key', {
+                        method: 'POST', body: {...payload, id: checkInRetry.id}
+                    });
+                } else {
+                    const name = guest && guest.guestReason ? guest.name + ' (' + guest.guestReason + ')' : (guest || member).name;
+                    record = await pb.collection('logs').create({
+                        name, role: (guest || member).role, zone, status: 'Checked In', usedKey: false
+                    });
+                }
+                if (!record?.id) throw new Error('No check-in confirmation returned.');
                 localStorage.setItem('rfe_glass_record_id', record.id);
+                checkInRetry = null;
+                if (usedKey === true) {
+                    currentDoorStatus = record.doorStatus;
+                    updateDoorUI();
+                }
+                closeKeyModal();
+                goToView('view-active');
+                document.getElementById('door-status-indicator').classList.replace('hidden', 'flex');
+                try { playCheckInSound(); } catch (_) { /* audio does not determine whether check-in saved */ }
                 fetchBoard();
-            } catch (error) {
-                alert("Network error.");
-                goToView('view-zone');
+            } catch (err) {
+                alert(usedKey === true
+                    ? 'Could not confirm the check-in and door report. Retry this same check-in; it will not be saved twice.'
+                    : 'Could not confirm your check-in. Check your connection and try again.');
+            } finally {
+                checkInPending = false;
             }
         }
 
